@@ -29,6 +29,7 @@ import {
 import { createCacheKey } from './cache-key'
 import { addSearchParamsIfPageSegment } from '../../../shared/lib/segment'
 import { NavigationResultTag } from '../segment-cache'
+import { HEAD_CACHE_KEY } from '../../../shared/lib/segment-cache/segment-value-encoding'
 
 type MPANavigationResult = {
   tag: NavigationResultTag.MPA
@@ -120,8 +121,9 @@ export function navigate(
     const snapshot = readRenderSnapshotFromCache(now, route, route.tree)
     const prefetchFlightRouterState = snapshot.flightRouterState
     const prefetchSeedData = snapshot.seedData
-    const prefetchHead = route.head
-    const isPrefetchHeadPartial = route.isHeadPartial
+    const headSnapshot = readHeadSnapshotFromCache(now, route)
+    const prefetchHead = headSnapshot.rsc
+    const isPrefetchHeadPartial = headSnapshot.isPartial
     // TODO: The "canonicalUrl" stored in the cache doesn't include the hash,
     // because hash entries do not vary by hash fragment. However, the one
     // we set in the router state *does* include the hash, and it's used to
@@ -167,8 +169,9 @@ export function navigate(
       )
       const prefetchFlightRouterState = snapshot.flightRouterState
       const prefetchSeedData = snapshot.seedData
-      const prefetchHead = optimisticRoute.head
-      const isPrefetchHeadPartial = optimisticRoute.isHeadPartial
+      const headSnapshot = readHeadSnapshotFromCache(now, optimisticRoute)
+      const prefetchHead = headSnapshot.rsc
+      const isPrefetchHeadPartial = headSnapshot.isPartial
       const newCanonicalUrl = optimisticRoute.canonicalUrl + url.hash
       return navigateUsingPrefetchedRouteTree(
         now,
@@ -404,6 +407,43 @@ function readRenderSnapshotFromCache(
       hasRuntimePrefetch,
     ],
   }
+}
+
+function readHeadSnapshotFromCache(
+  now: number,
+  route: FulfilledRouteCacheEntry
+): { rsc: HeadData; isPartial: boolean } {
+  // Same as readRenderSnapshotFromCache, but for the head
+  let rsc: React.ReactNode | null = null
+  let isPartial: boolean = true
+  const canonicalSegmentKeypath = getCanonicalSegmentKeypath(
+    route,
+    HEAD_CACHE_KEY
+  )
+  const segmentEntry = readSegmentCacheEntry(now, canonicalSegmentKeypath)
+  if (segmentEntry !== null) {
+    switch (segmentEntry.status) {
+      case EntryStatus.Fulfilled: {
+        rsc = segmentEntry.rsc
+        isPartial = segmentEntry.isPartial
+        break
+      }
+      case EntryStatus.Pending: {
+        const promiseForFulfilledEntry = waitForSegmentCacheEntry(segmentEntry)
+        rsc = promiseForFulfilledEntry.then((entry) =>
+          entry !== null ? entry.rsc : null
+        )
+        isPartial = true
+        break
+      }
+      case EntryStatus.Empty:
+      case EntryStatus.Rejected:
+        break
+      default:
+        segmentEntry satisfies never
+    }
+  }
+  return { rsc, isPartial }
 }
 
 async function navigateDynamicallyWithNoPrefetch(
