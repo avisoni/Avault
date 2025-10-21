@@ -178,7 +178,7 @@ import {
   workUnitAsyncStorage,
   type PrerenderStore,
 } from './work-unit-async-storage.external'
-import { consoleAsyncStorage } from './console-async-storage.external'
+// import { consoleAsyncStorage } from './console-async-storage.external'
 import { CacheSignal } from './cache-signal'
 import { getTracedMetadata } from '../lib/trace/utils'
 import { InvariantError } from '../../shared/lib/invariant-error'
@@ -2454,7 +2454,7 @@ async function renderToStream(
       // We only have a Prerender environment for projects opted into cacheComponents
       cacheComponents
     ) {
-      const [resolveValidation, validationOutlet] = createValidationOutlet()
+      // const [resolveValidation, validationOutlet] = createValidationOutlet()
       let debugChannel: DebugChannelPair | undefined
       const getPayload = async (
         // eslint-disable-next-line @typescript-eslint/no-shadow
@@ -2472,7 +2472,7 @@ async function renderToStream(
         // even if we end up discarding a render and restarting,
         // because we're not going to wait for the stream to complete,
         // so leaving the validation unresolved is fine.
-        payload._validation = validationOutlet
+        // payload._validation = validationOutlet
 
         if (isBypassingCachesInDev(renderOpts, requestStore)) {
           // Mark the RSC payload to indicate that caches were bypassed in dev.
@@ -2545,17 +2545,17 @@ async function renderToStream(
       // TODO(restart-on-cache-miss):
       // This can probably be optimized to do less work,
       // because we've already made sure that we have warm caches.
-      consoleAsyncStorage.run(
-        { dim: true },
-        spawnDynamicValidationInDev,
-        resolveValidation,
-        tree,
-        ctx,
-        res.statusCode === 404,
-        clientReferenceManifest,
-        requestStore,
-        devValidatingFallbackParams
-      )
+      // consoleAsyncStorage.run(
+      //   { dim: true },
+      //   spawnDynamicValidationInDev,
+      //   resolveValidation,
+      //   tree,
+      //   ctx,
+      //   res.statusCode === 404,
+      //   clientReferenceManifest,
+      //   requestStore,
+      //   devValidatingFallbackParams
+      // )
     } else {
       // This is a dynamic render. We don't do dynamic tracking because we're not prerendering
       const RSCPayload: RSCPayload & RSCPayloadDevProperties =
@@ -2997,6 +2997,9 @@ async function renderWithRestartOnCacheMissInDev(
 
   let debugChannel = setReactDebugChannel && createDebugChannel()
 
+  const staticChunks: Array<Uint8Array> = []
+  const runtimeChunks: Array<Uint8Array> = []
+
   const initialRscPayload = await getPayload(requestStore)
   const maybeInitialServerStream = await workUnitAsyncStorage.run(
     requestStore,
@@ -3024,10 +3027,7 @@ async function renderWithRestartOnCacheMissInDev(
           return stream
         },
         (stream) => {
-          // Runtime stage
-          initialStageController.advanceStage(RenderStage.Runtime)
-
-          // If we had a cache miss in the static stage, we'll have to disard this stream
+          // If we had a cache miss in the static stage, we'll have to discard this stream
           // and render again once the caches are warm.
           if (cacheSignal.hasPendingReads()) {
             return null
@@ -3035,27 +3035,49 @@ async function renderWithRestartOnCacheMissInDev(
 
           // If there's no cache misses, we'll continue rendering,
           // and see if there's any cache misses in the runtime stage.
-          return stream
+          // We accumulate static chunks up to the stage deadline within this task
+          const [continuationStream, staticStream] = stream.tee()
+          accumulateStreamChunksToDeadline(
+            staticStream,
+            staticChunks,
+            initialStageController,
+            RenderStage.Runtime
+          )
+          return continuationStream
         },
-        async (maybeStream) => {
+        async (stream) => {
           // Dynamic stage
 
           // If we had cache misses in either of the previous stages,
           // then we'll only use this render for filling caches.
           // We won't advance the stage, and thus leave dynamic APIs hanging,
           // because they won't be cached anyway, so it'd be wasted work.
-          if (maybeStream === null || cacheSignal.hasPendingReads()) {
+          if (stream === null || cacheSignal.hasPendingReads()) {
             return null
           }
 
-          // If there's no cache misses, we'll use this render, so let it advance to the dynamic stage.
-          initialStageController.advanceStage(RenderStage.Dynamic)
-          return maybeStream
+          // If there were no cache misses we can just use this stream without
+          // restarting.
+          const [continuationStream, runtimeStream] = stream.tee()
+          accumulateStreamChunksToDeadline(
+            runtimeStream,
+            runtimeChunks,
+            initialStageController,
+            RenderStage.Dynamic
+          )
+          return continuationStream
         }
       )
   )
 
   if (maybeInitialServerStream !== null) {
+    let dec = new TextDecoder()
+    console.log('FROM INITIAL', {
+      staticChunks: staticChunks.map((c) => dec.decode(c)),
+    })
+    console.log('FROM INITIAL', {
+      runtimeChunks: runtimeChunks.map((c) => dec.decode(c)),
+    })
     // No cache misses. We can use the stream as is.
     return {
       stream: maybeInitialServerStream,
@@ -3063,6 +3085,11 @@ async function renderWithRestartOnCacheMissInDev(
       requestStore,
     }
   }
+
+  // We had a cache miss and need to restart after filling caches. Let's clear out the
+  // staticChunks and runtimeChunks we previously accumulated
+  staticChunks.length = 0
+  runtimeChunks.length = 0
 
   if (process.env.NODE_ENV === 'development' && setCacheStatus) {
     setCacheStatus('filling', htmlRequestId, requestId)
@@ -3125,17 +3152,35 @@ async function renderWithRestartOnCacheMissInDev(
         )
       },
       (stream) => {
-        // Runtime stage
-        finalStageController.advanceStage(RenderStage.Runtime)
-        return stream
+        const [continuationStream, staticStream] = stream.tee()
+        accumulateStreamChunksToDeadline(
+          staticStream,
+          staticChunks,
+          finalStageController,
+          RenderStage.Runtime
+        )
+        return continuationStream
       },
       (stream) => {
-        // Dynamic stage
-        finalStageController.advanceStage(RenderStage.Dynamic)
-        return stream
+        const [continuationStream, runtimeStream] = stream.tee()
+        accumulateStreamChunksToDeadline(
+          runtimeStream,
+          runtimeChunks,
+          finalStageController,
+          RenderStage.Dynamic
+        )
+        return continuationStream
       }
     )
   )
+
+  let dec = new TextDecoder()
+  console.log('FROM SECOND', {
+    staticChunks: staticChunks.map((c) => dec.decode(c)),
+  })
+  console.log('FROM SECOND', {
+    runtimeChunks: runtimeChunks.map((c) => dec.decode(c)),
+  })
 
   if (process.env.NODE_ENV === 'development' && setCacheStatus) {
     setCacheStatus('filled', htmlRequestId, requestId)
@@ -3145,6 +3190,60 @@ async function renderWithRestartOnCacheMissInDev(
     stream: finalServerStream,
     debugChannel,
     requestStore,
+  }
+}
+
+/**
+ * We call this at the beginning of the task callback that begins a new stage.
+ * We don't advance the stage synchronously because we don't want any work to get
+ * scheduled in React before we have had a chance to read all enqueue chunks
+ *
+ * It is ok to await before calling this as long as that await is guaranteed to
+ * be microtasky.
+ *
+ * We wait a tick in a microtask which allows the currently enqueue chunks to flush.
+ * We then cancel the stream and advance the stage. This should be compatible with
+ * libraries that use techniques like data loader because we're in the first phase
+ * of a new task so there will be nothing on the microtask queue or tick queue that
+ * can schedule new work
+ */
+async function accumulateStreamChunksToDeadline(
+  stream: ReadableStream<Uint8Array>,
+  target: Array<Uint8Array>,
+  stageController: StagedRenderingController,
+  stage: typeof RenderStage.Runtime | typeof RenderStage.Dynamic
+): Promise<void> {
+  const reader = stream.getReader()
+
+  let expired = false
+  Promise.resolve().then(() => {
+    process.nextTick(() => {
+      // Runtime stage
+      expired = true
+      reader.cancel()
+      stageController.advanceStage(stage)
+    })
+  })
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) {
+        console.log('stream done')
+        break
+      }
+      if (expired) {
+        console.log('stream expired')
+        throw new InvariantError(
+          '`accumulateStringChunks` received a chunk after deadline'
+        )
+      }
+      console.log('chunk enqueued')
+      target.push(value)
+    }
+  } catch (e) {
+    console.log('read rejected', { e })
+    // When we release the lock we may reject the read
   }
 }
 
