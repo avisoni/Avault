@@ -1,0 +1,21 @@
+{
+  "name": "foo",
+  "version": "1.0.0",
+  "description": "",
+  "main": "./entry/req.js",
+  "type": "module",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "exports": {
+    ".": {
+      "edge-light": "./entry/edge-light.js",
+      "next-js": "./entry/next-js.js",
+      "import": "./entry/imp.js",
+      "require": "./entry/req.js"
+    }
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}
